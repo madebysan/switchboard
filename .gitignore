@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env*
+!.env.example
+.vercel/
+.lanes/
+work/
+prototypes/
+.claude/
+.codex/
+*.tsbuildinfo
+*.log
+.DS_Store
+_archived/

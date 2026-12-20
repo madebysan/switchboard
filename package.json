@@ -1,0 +1,48 @@
+{
+  "name": "switchboard",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "description": "One tool inside a coded prototype: branches, comments, compare and prototype configuration.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/madebysan/switchboard.git"
+  },
+  "bugs": {
+    "url": "https://github.com/madebysan/switchboard/issues"
+  },
+  "homepage": "https://github.com/madebysan/switchboard#readme",
+  "engines": {
+    "node": ">=22.18.0 <23.0.0 || >=23.6.0"
+  },
+  "bin": {
+    "switchboard": "bin/switchboard.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "install-into": "node scripts/check-node.mjs && node scripts/install.mts",
+    "comments": "node scripts/check-node.mjs && node scripts/comments.mts",
+    "build": "node scripts/check-node.mjs && node scripts/build.mts",
+    "notices": "node scripts/check-node.mjs && node scripts/build.mts --notices",
+    "helper": "node scripts/check-node.mjs && node scripts/helper.mts",
+    "install-script": "node scripts/check-node.mjs && node scripts/install-script.mts",
+    "switchboard": "node bin/switchboard.mjs",
+    "test": "node scripts/check-node.mjs && node --test src/server/server.test.ts test/install.test.mts",
+    "test:panel": "node scripts/check-node.mjs && node --test test/panel.test.mts",
+    "test:all": "npm test && npm run test:panel"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@vercel/blob": "^3.0.0"
+  }
+}

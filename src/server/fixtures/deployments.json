@@ -1,0 +1,20 @@
+{
+  "deployments": [
+    { "uid": "dpl_1", "url": "my-prototype-aaa1.vercel.app", "created": 1765900000000, "state": "BUILDING", "readyState": "BUILDING", "target": null,
+      "meta": { "gitCommitRef": "lab/checkout-flow-v2-compact-sheet", "gitCommitSha": "1111111abcdef" } },
+    { "uid": "dpl_2", "url": "my-prototype-bbb2.vercel.app", "created": 1765800000000, "state": "READY", "readyState": "READY", "target": null,
+      "alias": ["my-prototype-git-lab-checkout-flow-v2-team.vercel.app"],
+      "meta": { "githubCommitRef": "lab/checkout-flow-v2", "githubCommitSha": "2222222abcdef" } },
+    { "uid": "dpl_3", "url": "my-prototype-ccc3.vercel.app", "created": 1765700000000, "state": "ERROR", "readyState": "ERROR", "target": null,
+      "meta": { "gitCommitRef": "lab/checkout-flow-v2" } },
+    { "uid": "dpl_4", "url": "my-prototype-ddd4.vercel.app", "created": 1765600000000, "state": "READY", "readyState": "READY", "target": null,
+      "meta": { "gitCommitRef": "lab/checkout-flow-v2" } },
+    { "uid": "dpl_5", "url": "my-prototype-eee5.vercel.app", "created": 1765500000000, "state": "READY", "readyState": "READY", "target": "production", "meta": {} },
+    { "uid": "dpl_6", "url": "my-prototype-fff6.vercel.app", "created": 1765400000000, "state": "CANCELED", "readyState": "CANCELED", "target": null,
+      "meta": { "gitCommitRef": "lab/remove-banner" } },
+    { "uid": "dpl_7", "url": "my-prototype-ggg7.vercel.app", "created": 1765300000000, "state": "READY", "readyState": "READY", "target": null, "meta": {} },
+    { "uid": "dpl_8", "url": "my-prototype-hhh8.vercel.app", "created": 1765200000000, "state": "QUEUED", "readyState": "QUEUED", "target": null,
+      "meta": { "gitCommitRef": "dependabot/npm_and_yarn/next-16.4.7" } }
+  ],
+  "pagination": { "count": 8, "next": null, "prev": null }
+}
