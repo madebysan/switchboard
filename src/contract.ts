@@ -149,6 +149,16 @@ export function descriptiveText(text: string): string {
   return text.replace(/https?:\/\/\S+|[^\s@]+@[^\s@]+\.[^\s@]+|\b[A-Za-z0-9_-]{28,}\b|\b(?:\d[ -]?){9,}\b/gi, "[redacted]");
 }
 
+/** Text for a field that is one line by nature: no line breaks, and no control characters to steer a terminal with. */
+export function singleLine(text: string): string {
+  return text.replace(/[\p{Cc}\u2028\u2029]+/gu, " ");
+}
+
+/** A comment's own words, without control characters. Line breaks and tabs stay, so it reads the same in the panel. */
+export function plainLines(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/\r/g, " ").replace(/(?![\n\t])\p{Cc}/gu, "");
+}
+
 /** One comment and its replies. It belongs to one branch and one page of the prototype. */
 export interface CommentThread {
   id: string;

@@ -24,7 +24,7 @@ import type { Storage } from "./storage.ts";
 import type { MetaStore } from "./store.ts";
 import { resolveBranches } from "./tree.ts";
 import { applyChecks, checkBranches, forget, memoryRegistry, register, RegistryError, registryRawBranches, selfFromEnv, storedRegistry } from "./registry.ts";
-import type { RegistryStore, Self } from "./registry.ts";
+import type { RegistryFile, RegistryStore, Self } from "./registry.ts";
 import { groupDeployments, listDeployments, VercelApiError } from "./vercel.ts";
 import type { RawBranch, VercelConfig } from "./vercel.ts";
 
@@ -148,7 +148,18 @@ async function hostedRawBranches(config: SwitchboardConfig, request: RequestInfo
   const store = registryFor(config);
   if (!request) return registryRawBranches(await store.read());
   const self = selfFromEnv(process.env);
-  const checks = await checkBranches(await store.read(), self.branch, request.listPath, new Date(), pruneFetch ?? fetch);
+  const current = await store.read();
+  const checks = await checkBranches(current, self.branch, request.listPath, new Date(), pruneFetch ?? fetch);
+  const answer = (file: RegistryFile): RawBranch[] => {
+    const listed = file.branches[self.branch];
+    // A preview of a branch whose live site is listed is not "older": it may well be the newer code.
+    const besideLive = listed?.production === true && !self.production;
+    if (listed && !besideLive && listed.deployment !== self.deployment && listed.url !== self.url) notes.newer = listed.url;
+    return registryRawBranches(file);
+  };
+  // Nothing to add and nothing was checked, as on almost every refresh: the list just read is the answer. Reading it
+  // again would cost another storage operation.
+  if (!checks && !register(current, self, new Date())) return answer(current);
   const run = async (): Promise<RawBranch[]> => {
     // Adding this deployment and applying the checks is one change to the list, made on top of whatever the list
     // holds at that moment, so a branch adding itself from another server at the same time is not lost.
@@ -158,11 +169,7 @@ async function hostedRawBranches(config: SwitchboardConfig, request: RequestInfo
       const checked = checks ? applyChecks(added ?? before, checks, now) : null;
       return checked ?? added;
     });
-    const listed = file.branches[self.branch];
-    // A preview of a branch whose live site is listed is not "older": it may well be the newer code.
-    const besideLive = listed?.production === true && !self.production;
-    if (listed && !besideLive && listed.deployment !== self.deployment && listed.url !== self.url) notes.newer = listed.url;
-    return registryRawBranches(file);
+    return answer(file);
   };
   const done = registryQueue.then(run, run);
   registryQueue = done.catch(() => undefined);

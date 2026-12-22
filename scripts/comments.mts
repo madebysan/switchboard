@@ -87,7 +87,9 @@ async function main(): Promise<void> {
       const text = agentBrief(threads, origin, `${branch} at ${origin}`);
       console.log(text || `No open comments on ${branch}.`);
     } else {
-      console.log(JSON.stringify({ branch, threads: flags.all ? threads : threads.filter((t) => !t.resolved) }, null, 2));
+      const text = JSON.stringify({ branch, threads: flags.all ? threads : threads.filter((t) => !t.resolved) }, null, 2);
+      // JSON escapes most control characters but not these, and a terminal can still act on them.
+      console.log(text.replace(/[\u007f-\u009f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
     }
     return;
   }

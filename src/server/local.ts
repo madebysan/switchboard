@@ -2,13 +2,16 @@
 // and starts a Vercel preview deploy. Everything here is opt-in: it only runs when the config has `local`,
 // NODE_ENV is "development", there is no Vercel token and mock mode is off (see isLocalMode).
 import { execFile, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants } from "node:fs";
 import { copyFile, lstat, mkdir, open, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
-import { createConnection, createServer } from "node:net";
+import { createServer } from "node:net";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import type { DeployState } from "../contract.ts";
+import { checkProcess, checkServer, portAnswers, processAlive, processStarted, stopProcess } from "./processes.ts";
+import type { ProcessCheck, RecordedProcess } from "./processes.ts";
+import { withFileLock } from "./storage.ts";
 import type { RawBranch } from "./vercel.ts";
 
 const run = promisify(execFile);
@@ -87,8 +90,11 @@ const LOCKFILES = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock
 /** Thrown for a request that clashes with what exists (HTTP 409). The message is shown to the user. */
 export class ConflictError extends Error {}
 
-/** What the state file keeps for each lab branch that has been created or deployed from here. */
-export interface LocalBranchState {
+/**
+ * What the state file keeps for each lab branch that has been created or deployed from here. `pid` is the branch's
+ * local server, when Switchboard started one.
+ */
+export interface LocalBranchState extends RecordedProcess {
   url: string | null;
   deploy: "building" | "ready" | "broken";
   commit: string | null;
@@ -98,10 +104,15 @@ export interface LocalBranchState {
   log: string;
   /** The branch this one was created from, when that isn't main. */
   parent?: string;
-  /** The process id of the branch's local server, when Switchboard started one. */
-  pid?: number;
   /** A fingerprint of the lockfiles the working copy's packages were last installed from. */
   installed?: string;
+  /** While building: the port kept for this branch's server, so no other branch is given it. */
+  port?: number;
+  /** While building: which attempt this is. One that was overtaken no longer finds its own id here (see updateBuild). */
+  build?: string;
+  /** While building: the Switchboard process that will record the result, and when it started (see RecordedProcess). */
+  builder?: number;
+  builderStarted?: string;
 }
 
 export interface LocalStateFile {
@@ -177,7 +188,7 @@ export async function readState(commonDir: string): Promise<LocalStateFile> {
 /** Writes the state file atomically: a temp file in the same folder, then a rename. */
 export async function writeState(commonDir: string, state: LocalStateFile): Promise<void> {
   const path = stateFilePath(commonDir);
-  const tmp = `${path}.${process.pid}.tmp`;
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   await mkdir(dirname(path), { recursive: true });
   await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`);
   await rename(tmp, path);
@@ -185,22 +196,107 @@ export async function writeState(commonDir: string, state: LocalStateFile): Prom
   rawCache.clear();
 }
 
+// One change at a time within this server, so only other branches' servers are ever waited for at the lock.
+let stateQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Reads the state file, lets `fn` change it and saves it as one step, so two changes made at the same moment both
+ * land, also from another branch's server. Everything that changes the file goes through here. Keep `fn` short, with
+ * no installs, checkouts or waiting for servers, and never call this from inside it: the lock isn't re-entrant.
+ */
+async function changeState<T>(commonDir: string, fn: (state: LocalStateFile) => T | Promise<T>): Promise<T> {
+  const run = (): Promise<T> =>
+    withFileLock(stateFilePath(commonDir), async () => {
+      const state = await readState(commonDir);
+      const before = JSON.stringify(state);
+      const result = await fn(state);
+      if (JSON.stringify(state) !== before) await writeState(commonDir, state);
+      return result;
+    });
+  const done = stateQueue.then(run, run);
+  stateQueue = done.catch(() => undefined);
+  return done;
+}
+
 /** Merges one branch's fields into the state file and saves it. */
 export async function updateState(commonDir: string, name: string, patch: Partial<LocalBranchState> & Pick<LocalBranchState, "worktree" | "log">): Promise<void> {
-  const state = await readState(commonDir);
-  // Typed as possibly missing on purpose: hosts without noUncheckedIndexedAccess would otherwise
-  // reject the defaults below as always overwritten.
-  const prev: LocalBranchState | undefined = state.branches[name];
-  const base: LocalBranchState = prev ?? {
-    url: null,
-    deploy: "building",
-    commit: null,
-    deployedAt: null,
-    worktree: patch.worktree,
-    log: patch.log,
-  };
-  state.branches[name] = { ...base, ...patch };
-  await writeState(commonDir, state);
+  await changeState(commonDir, (state) => {
+    // Typed as possibly missing on purpose: hosts without noUncheckedIndexedAccess would otherwise
+    // reject the defaults below as always overwritten.
+    const prev: LocalBranchState | undefined = state.branches[name];
+    const base: LocalBranchState = prev ?? {
+      url: null,
+      deploy: "building",
+      commit: null,
+      deployedAt: null,
+      worktree: patch.worktree,
+      log: patch.log,
+    };
+    state.branches[name] = { ...base, ...patch };
+  });
+}
+
+/** The port of a branch's server: the one kept for it while it starts, else the one in its address. Null when it has none. */
+function recordedPort(rec: LocalBranchState | undefined): number | null {
+  if (rec?.port !== undefined) return rec.port;
+  return (rec?.url && Number(new URL(rec.url).port)) || null;
+}
+
+// ---------- builds in progress ----------
+
+/** What a "building" record says about who is building it. */
+async function beginBuild(): Promise<{ build: string; builder: number; builderStarted?: string }> {
+  return { build: randomUUID(), builder: process.pid, builderStarted: (await processStarted(process.pid)) ?? undefined };
+}
+
+/** Clears those fields once the result is in. */
+const BUILD_DONE = { port: undefined, build: undefined, builder: undefined, builderStarted: undefined };
+
+/**
+ * Saves something about a build in progress. Changes nothing and returns false when that build was overtaken: its
+ * branch was deleted, or started again, in the meantime.
+ */
+async function updateBuild(commonDir: string, branch: string, build: string, patch: Partial<LocalBranchState>): Promise<boolean> {
+  return changeState(commonDir, (state) => {
+    const rec = state.branches[branch];
+    if (rec?.build !== build) return false;
+    state.branches[branch] = { ...rec, ...patch };
+    return true;
+  });
+}
+
+/** Puts a branch's record back as it was, for a build that couldn't begin after all. */
+async function undoBuild(commonDir: string, branch: string, build: string, before: LocalBranchState | undefined): Promise<void> {
+  await changeState(commonDir, (state) => {
+    if (state.branches[branch]?.build !== build) return;
+    if (before) state.branches[branch] = before;
+    else delete state.branches[branch];
+  });
+}
+
+/** When a build's log last moved. No log at all counts as long ago. */
+async function logTime(rec: LocalBranchState): Promise<number> {
+  try {
+    return (await stat(rec.log)).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/** Whether the Switchboard process that was building this has ended. Older records don't say who that was. */
+async function builderGone(rec: LocalBranchState): Promise<boolean> {
+  if (rec.builder === undefined) return false;
+  if (viaShell) return !processAlive(rec.builder);
+  return (await checkProcess({ pid: rec.builder, pidStarted: rec.builderStarted })) === "gone";
+}
+
+/** Whether the server recorded for a branch has ended. Records written by hand have none. */
+async function serverGone(rec: LocalBranchState): Promise<boolean> {
+  if (rec.pid === undefined) return false;
+  // Asked for every branch each time the list is read, and Windows is slow to say when a process started: there an id
+  // in use is enough. Nothing is signalled on this answer.
+  if (viaShell) return !processAlive(rec.pid);
+  return (await checkServer(rec, recordedPort(rec))) === "gone";
 }
 
 // ---------- listing ----------
@@ -312,51 +408,18 @@ async function readLocalRawBranches(origin: string, cwd: string): Promise<RawBra
   const main = await mainBranchName(root);
   const [rows, state] = await Promise.all([gitBranchRows(root, main), readState(commonDir)]);
   const logTimes: Record<string, number> = {};
-  for (const [name, rec] of Object.entries(state.branches)) {
-    if (rec.deploy !== "building") continue;
-    try {
-      logTimes[name] = (await stat(rec.log)).mtimeMs;
-    } catch {
-      logTimes[name] = 0; // no log at all: treat as stale
-    }
-  }
-  // A recorded server whose process is gone (a restart of this computer, a crash) is not offered as ready.
   const stopped = new Set<string>();
-  for (const [name, rec] of Object.entries(state.branches)) {
-    if (name !== "main" && rec.deploy === "ready" && rec.pid !== undefined && !processAlive(rec.pid)) stopped.add(name);
-  }
+  await Promise.all(
+    Object.entries(state.branches).map(async ([name, rec]) => {
+      if (rec.deploy === "building") logTimes[name] = await logTime(rec);
+      if (name === "main") return;
+      // A recorded server whose process is gone (a restart of this computer, a crash) is not offered as ready, and a
+      // build whose Switchboard is gone is not going to finish.
+      const over = rec.deploy === "building" ? await builderGone(rec) : rec.deploy === "ready" && (await serverGone(rec));
+      if (over) stopped.add(name);
+    }),
+  );
   return mergeLocalBranches(rows, state, origin, Date.now(), logTimes, stopped, main ?? "main");
-}
-
-/**
- * Asks a server Switchboard started to stop. It was started as the head of its own group, so the signal goes to the
- * whole group: a wrapper such as a package runner and the real server behind it end together, and the port is freed.
- * (Windows has no groups; there the one process is signalled.)
- */
-export function stopProcess(pid: number): void {
-  try {
-    process.kill(process.platform === "win32" ? pid : -pid, "SIGTERM");
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    // No such group (it was not started as one): signal the process itself. Already gone: nothing to do.
-    if (code !== "ESRCH") throw err;
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch (inner) {
-      if ((inner as NodeJS.ErrnoException).code !== "ESRCH") throw inner;
-    }
-  }
-}
-
-/** Whether a process with this id exists. */
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // EPERM: it exists but belongs to someone else.
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 // ---------- deploy ----------
@@ -424,6 +487,7 @@ async function startDeploy(
   worktree: string,
   logPath: string,
   command: { cmd: string; args: string[] },
+  build: string,
 ): Promise<void> {
   await mkdir(dirname(logPath), { recursive: true });
   const fd = await open(logPath, "w");
@@ -444,13 +508,12 @@ async function startDeploy(
       } catch (e) {
         console.error(`Switchboard: couldn't read the commit of ${branch}`, e);
       }
-      await updateState(paths.commonDir, branch, {
-        worktree,
-        log: logPath,
+      await updateBuild(paths.commonDir, branch, build, {
         deploy: url ? "ready" : "broken",
         url,
         commit,
         deployedAt: url ? new Date().toISOString() : null,
+        ...BUILD_DONE,
       });
     } catch (e) {
       console.error(`Switchboard: couldn't record the deploy result of ${branch}`, e);
@@ -477,24 +540,6 @@ async function startDeploy(
 /** How long a new branch's server gets to start answering before it shows as broken. */
 const SERVE_START_MS = 90_000;
 
-/** Whether nothing is listening on the port yet. */
-/** True when something answers on the port, under any of this computer's names: some servers listen on one only. */
-async function portAnswers(port: number): Promise<boolean> {
-  const tryHost = (host: string): Promise<boolean> =>
-    new Promise((done) => {
-      const socket = createConnection({ port, host });
-      socket.once("connect", () => {
-        socket.destroy();
-        done(true);
-      });
-      socket.once("error", () => done(false));
-    });
-  for (const host of ["localhost", "127.0.0.1", "::1"]) {
-    if (await tryHost(host)) return true;
-  }
-  return false;
-}
-
 /** Free means nothing can be bound there by us and nothing answers there: a server on one local name only still counts as taking it. */
 async function portIsFree(port: number): Promise<boolean> {
   const bindable = await new Promise<boolean>((done) => {
@@ -506,12 +551,12 @@ async function portIsFree(port: number): Promise<boolean> {
   return bindable && !(await portAnswers(port));
 }
 
-/** The first port from `firstPort` up that no branch in the state file uses and nothing listens on. */
+/** The first port from `firstPort` up that no branch in the state file uses, or is starting on, and nothing listens on. */
 export async function pickPort(firstPort: number, state: LocalStateFile): Promise<number> {
   const taken = new Set<number>();
   for (const rec of Object.values(state.branches)) {
-    const port = rec.url ? Number(new URL(rec.url).port) : NaN;
-    if (!Number.isNaN(port)) taken.add(port);
+    const port = recordedPort(rec);
+    if (port !== null) taken.add(port);
   }
   for (let port = firstPort; port < firstPort + 200; port++) {
     if (!taken.has(port) && (await portIsFree(port))) return port;
@@ -605,7 +650,7 @@ function runToEnd(command: readonly string[], worktree: string, logPath: string)
 }
 
 /** Run the install in the prototype's own folder. Copy opted-in files only after installation. */
-async function prepareWorktree(paths: RepoPaths, branch: string, worktree: string, logPath: string, serve: LocalServeConfig) {
+async function prepareWorktree(paths: RepoPaths, branch: string, worktree: string, logPath: string, serve: LocalServeConfig, build: string) {
   const dir = serve.directory || ".";
   if (isAbsolute(dir) || dir.split(/[\\/]/).includes("..")) throw new Error("The prototype must be inside the repository.");
   const cwd = join(worktree, dir);
@@ -618,7 +663,7 @@ async function prepareWorktree(paths: RepoPaths, branch: string, worktree: strin
       await mkdir(dirname(logPath), { recursive: true });
       await writeFile(logPath, `Installing packages: ${serve.install.join(" ")}\n`);
       await runToEnd(serve.install, cwd, logPath);
-      await updateState(paths.commonDir, branch, { worktree, log: logPath, installed: now });
+      if (!(await updateBuild(paths.commonDir, branch, build, { installed: now }))) throw new Error(`${branch} was deleted or started again while its packages were installing`);
       installed = true;
     }
   }
@@ -631,20 +676,30 @@ async function prepareWorktree(paths: RepoPaths, branch: string, worktree: strin
  * background: installing can take minutes, and the request that asked must not wait for it. The branch reads as
  * starting until the port answers, and as broken, with the reason in its log, when a step fails.
  */
-async function startServer(paths: RepoPaths, name: string, worktree: string, logPath: string, serve: LocalServeConfig, port: number): Promise<void> {
-  if (!serve.directory && !serve.copy?.length && !serve.install?.length) return launchServer(paths, name, worktree, logPath, serve, port, false);
+async function startServer(paths: RepoPaths, name: string, worktree: string, logPath: string, serve: LocalServeConfig, build: string): Promise<void> {
   const branch = `lab/${name}`;
+  const failed = async (e: unknown): Promise<void> => {
+    console.error(`Switchboard: couldn't get ${branch} ready`, e);
+    try {
+      await updateBuild(paths.commonDir, branch, build, { deploy: "broken", url: null, deployedAt: null, ...BUILD_DONE });
+    } catch (inner) {
+      console.error(`Switchboard: couldn't record that ${branch} failed`, inner);
+    }
+  };
+  if (!serve.directory && !serve.copy?.length && !serve.install?.length) {
+    try {
+      return await launchServer(paths, name, worktree, logPath, serve, build, false);
+    } catch (e) {
+      await failed(e);
+      throw e;
+    }
+  }
   void (async () => {
     try {
-      const installed = await prepareWorktree(paths, branch, worktree, logPath, serve);
-      await launchServer(paths, name, worktree, logPath, serve, port, installed);
+      const installed = await prepareWorktree(paths, branch, worktree, logPath, serve, build);
+      await launchServer(paths, name, worktree, logPath, serve, build, installed);
     } catch (e) {
-      console.error(`Switchboard: couldn't get ${branch} ready`, e);
-      try {
-        await updateState(paths.commonDir, branch, { worktree, log: logPath, deploy: "broken", url: null, deployedAt: null });
-      } catch (inner) {
-        console.error(`Switchboard: couldn't record that ${branch} failed`, inner);
-      }
+      await failed(e);
     }
   })();
 }
@@ -659,10 +714,20 @@ async function launchServer(
   worktree: string,
   logPath: string,
   serve: LocalServeConfig,
-  port: number,
+  build: string,
   keepLog: boolean,
 ): Promise<void> {
   const branch = `lab/${name}`;
+  // Installing can take minutes, and a program that isn't ours may have taken the port meanwhile: whatever answered
+  // there would be mistaken for this branch.
+  const port = await changeState(paths.commonDir, async (state) => {
+    const rec = state.branches[branch];
+    if (rec?.build !== build) return null;
+    const kept = rec.port !== undefined && (await portIsFree(rec.port)) ? rec.port : await pickPort(serve.firstPort, state);
+    state.branches[branch] = { ...rec, port: kept };
+    return kept;
+  });
+  if (port === null) return;
   const [cmd, ...args] = serve.command.map((part) => part.replaceAll("{port}", String(port)));
   if (!cmd) throw new Error("Switchboard can't create a branch: the local config's `serve.command` is empty.");
   await mkdir(dirname(logPath), { recursive: true });
@@ -678,7 +743,13 @@ async function launchServer(
   });
   child.unref();
   void fd.close();
-  if (child.pid !== undefined) await updateState(paths.commonDir, branch, { worktree, log: logPath, pid: child.pid });
+  if (child.pid !== undefined) {
+    const pidStarted = (await processStarted(child.pid)) ?? undefined;
+    if (!(await updateBuild(paths.commonDir, branch, build, { pid: child.pid, pidStarted }))) {
+      if (exited === null) stopProcess(child.pid);
+      return;
+    }
+  }
 
   const settle = async (ok: boolean, why: string): Promise<void> => {
     try {
@@ -689,13 +760,12 @@ async function launchServer(
       } catch (e) {
         console.error(`Switchboard: couldn't read the commit of ${branch}`, e);
       }
-      await updateState(paths.commonDir, branch, {
-        worktree,
-        log: logPath,
+      await updateBuild(paths.commonDir, branch, build, {
         deploy: ok ? "ready" : "broken",
         url: ok ? `http://localhost:${port}` : null,
         commit,
         deployedAt: ok ? new Date().toISOString() : null,
+        ...BUILD_DONE,
       });
     } catch (e) {
       console.error(`Switchboard: couldn't record the local server of ${branch}`, e);
@@ -704,7 +774,10 @@ async function launchServer(
   const deadline = Date.now() + SERVE_START_MS;
   const check = async (): Promise<void> => {
     if (exited !== null) return settle(false, exited);
-    if (await portAnswers(port)) return settle(true, "");
+    const answers = await portAnswers(port);
+    // It may have ended while the port was being asked: then the answer came from another program.
+    if (exited !== null) return settle(false, exited);
+    if (answers) return settle(true, "");
     if (Date.now() > deadline) return settle(false, `nothing answered on port ${port} in time`);
     setTimeout(() => void check(), 500);
   };
@@ -751,13 +824,36 @@ export async function createLocalBranch(
 
   // Check everything that can be checked before touching git, so a failure leaves nothing behind.
   const logPath = logFilePath(paths.commonDir, name);
-  const parent = from === main ? {} : { parent: from };
+  // A whole new record: nothing left from an earlier branch of this name, such as its installed packages, counts.
+  const record: LocalBranchState = {
+    url: null,
+    deploy: "building",
+    commit: null,
+    deployedAt: null,
+    worktree,
+    log: logPath,
+    ...(from === main ? {} : { parent: from }),
+  };
+  const begun = await beginBuild();
   if (local.serve) {
-    const port = await pickPort(local.serve.firstPort, await readState(paths.commonDir));
-    await mkdir(local.lanesDir, { recursive: true });
-    await git(paths.root, ["worktree", "add", "-b", branch, worktree, from]);
-    await updateState(paths.commonDir, branch, { worktree, log: logPath, deploy: "building", url: null, commit: null, deployedAt: null, ...parent });
-    await startServer(paths, name, worktree, logPath, local.serve, port);
+    const { firstPort } = local.serve;
+    // The port is chosen and kept in one step, before the slow part, so a branch made meanwhile gets another one.
+    const before = await changeState(paths.commonDir, async (state) => {
+      const rec = state.branches[branch];
+      if (rec?.deploy === "building" && !(await buildIsOver(rec))) throw new ConflictError(`A branch named ${branch} already exists.`);
+      const port = await pickPort(firstPort, state);
+      await emptyLog(logPath);
+      state.branches[branch] = { ...record, ...begun, port };
+      return rec;
+    });
+    try {
+      await mkdir(local.lanesDir, { recursive: true });
+      await git(paths.root, ["worktree", "add", "-b", branch, worktree, from]);
+    } catch (e) {
+      await undoBuild(paths.commonDir, branch, begun.build, before);
+      throw e;
+    }
+    await startServer(paths, name, worktree, logPath, local.serve, begun.build);
     return { branch, paths };
   }
 
@@ -774,20 +870,44 @@ export async function createLocalBranch(
   await mkdir(join(worktree, ".vercel"), { recursive: true });
   await copyFile(linkSource, join(worktree, ".vercel", "project.json"));
 
-  await updateState(paths.commonDir, branch, {
-    worktree,
-    log: logPath,
-    deploy: "building",
-    url: null,
-    commit: null,
-    deployedAt: null,
-    ...parent,
+  await changeState(paths.commonDir, (state) => {
+    state.branches[branch] = { ...record, ...begun };
   });
-  await startDeploy(paths, name, worktree, logPath, command);
+  await startDeploy(paths, name, worktree, logPath, command, begun.build);
   return { branch, paths };
 }
 
 // ---------- start ----------
+
+/** Whether a "building" record will never get its result: its Switchboard ended, or its log stopped moving long ago. */
+async function buildIsOver(rec: LocalBranchState): Promise<boolean> {
+  return (await builderGone(rec)) || Date.now() - (await logTime(rec)) > STALE_BUILD_MS;
+}
+
+/** Starts a build's log over, so a new build isn't taken for a stale one by the log of the last. */
+async function emptyLog(logPath: string): Promise<void> {
+  await mkdir(dirname(logPath), { recursive: true });
+  await writeFile(logPath, "");
+}
+
+/** Whether a branch's server is starting or running, by the same rules the list uses. */
+async function startingOrRunning(rec: LocalBranchState): Promise<boolean> {
+  if (rec.deploy === "building") return !(await buildIsOver(rec));
+  const port = recordedPort(rec);
+  if (rec.deploy !== "ready" || port === null || !(await portAnswers(port))) return false;
+  // Something answers at the old address, maybe another program. A record written by hand has no process to go by.
+  return rec.pid === undefined || (await checkServer(rec, port)) !== "gone";
+}
+
+/** Stops a recorded server when it is still ours, and waits for it to go. Returns what it was found to be. */
+async function stopServer(rec: LocalBranchState): Promise<ProcessCheck> {
+  const found = await checkServer(rec, recordedPort(rec));
+  if (found === "ours" && rec.pid !== undefined) {
+    stopProcess(rec.pid);
+    for (let i = 0; i < 30 && processAlive(rec.pid); i++) await new Promise((done) => setTimeout(done, 100));
+  }
+  return found;
+}
 
 /**
  * Starts the local server of an existing lab branch that has none running: one that was never started from the panel,
@@ -801,24 +921,57 @@ export async function startLocalBranch(local: LocalConfig, branch: string, cwd: 
   const paths = await repoPaths(cwd);
   if ((await git(paths.root, ["branch", "--list", branch])) === "") throw new ConflictError(`There is no branch named ${branch}.`);
 
-  const state = await readState(paths.commonDir);
-  const rec = state.branches[branch];
-  if (rec?.deploy === "building") return;
-  const oldPort = rec?.url ? Number(new URL(rec.url).port) : NaN;
-  if (rec?.deploy === "ready" && !Number.isNaN(oldPort) && (await portAnswers(oldPort))) return;
-
-  let worktree = worktreeOf(await git(paths.root, ["worktree", "list", "--porcelain"]), branch);
-  if (!worktree) {
-    worktree = join(local.lanesDir, name);
-    if (await exists(worktree)) throw new ConflictError(`The folder ${worktree} already exists, but ${branch} isn't checked out in it.`);
-    await mkdir(local.lanesDir, { recursive: true });
-    await git(paths.root, ["worktree", "add", worktree, branch]);
+  const last = (await readState(paths.commonDir)).branches[branch];
+  if (last) {
+    if (await startingOrRunning(last)) return;
+    // A server can be left behind by a start that was cut short, or by one that no longer answers.
+    await stopServer(last);
   }
-  // Keep the branch's old address when it is still free, so links to it keep working.
-  const port = !Number.isNaN(oldPort) && (await portIsFree(oldPort)) ? oldPort : await pickPort(local.serve.firstPort, state);
+
+  const checkedOut = worktreeOf(await git(paths.root, ["worktree", "list", "--porcelain"]), branch);
+  const worktree = checkedOut ?? join(local.lanesDir, name);
+  if (!checkedOut && (await exists(worktree))) throw new ConflictError(`The folder ${worktree} already exists, but ${branch} isn't checked out in it.`);
+
+  const { firstPort } = local.serve;
   const logPath = logFilePath(paths.commonDir, name);
-  await updateState(paths.commonDir, branch, { worktree, log: logPath, deploy: "building", url: null, deployedAt: null });
-  await startServer(paths, name, worktree, logPath, local.serve, port);
+  const begun = await beginBuild();
+  // Looking whether it is already starting and saying that it is are one step, so two requests never start two servers.
+  const claim = await changeState(paths.commonDir, async (state) => {
+    const rec = state.branches[branch];
+    if (rec && (await startingOrRunning(rec))) return null;
+    // Keep the branch's old address when it is still free, so links to it keep working.
+    const old = recordedPort(rec);
+    const kept = Object.entries(state.branches).some(([other, r]) => other !== branch && r.port !== undefined && r.port === old);
+    const port = old !== null && !kept && (await portIsFree(old)) ? old : await pickPort(firstPort, state);
+    await emptyLog(logPath);
+    state.branches[branch] = {
+      ...rec,
+      commit: rec?.commit ?? null,
+      worktree,
+      log: logPath,
+      deploy: "building",
+      url: null,
+      deployedAt: null,
+      pid: undefined,
+      pidStarted: undefined,
+      // A new working copy has no packages yet, whatever was installed in the one before it.
+      ...(checkedOut ? {} : { installed: undefined }),
+      ...begun,
+      port,
+    };
+    return { before: rec };
+  });
+  if (!claim) return;
+  if (!checkedOut) {
+    try {
+      await mkdir(local.lanesDir, { recursive: true });
+      await git(paths.root, ["worktree", "add", worktree, branch]);
+    } catch (e) {
+      await undoBuild(paths.commonDir, branch, begun.build, claim.before);
+      throw e;
+    }
+  }
+  await startServer(paths, name, worktree, logPath, local.serve, begun.build);
 }
 
 // ---------- delete ----------
@@ -829,13 +982,17 @@ export async function startLocalBranch(local: LocalConfig, branch: string, cwd: 
  */
 export async function stopLocalBranch(branch: string, cwd: string = process.cwd()): Promise<void> {
   const paths = await repoPaths(cwd);
-  const pid = (await readState(paths.commonDir)).branches[branch]?.pid;
-  if (pid === undefined || !processAlive(pid)) throw new ConflictError(`${branch} isn't running a server that Switchboard started.`);
-  stopProcess(pid);
-  // Wait for it to go, so the list read straight after already shows the branch as stopped.
-  for (let i = 0; i < 30 && processAlive(pid); i++) await new Promise((done) => setTimeout(done, 100));
+  const rec = (await readState(paths.commonDir)).branches[branch];
+  // It waits for the server to go, so the list read straight after already shows the branch as stopped.
+  const found = rec ? await stopServer(rec) : "gone";
+  if (found === "gone") throw new ConflictError(`${branch} isn't running a server that Switchboard started.`);
+  if (found === "unknown") throw notConfirmed(branch, rec);
   rawCache.clear();
 }
+
+/** Said when a server may be running that can't be told apart from someone else's program. */
+const notConfirmed = (branch: string, rec: LocalBranchState | undefined): ConflictError =>
+  new ConflictError(`Switchboard can't confirm that process ${rec?.pid} is the server of ${branch}, so it didn't stop it. If it is, end it yourself and try again.`);
 
 /** The folder where `branch` is checked out, from `git worktree list --porcelain`; null when it has none. */
 export function worktreeOf(listing: string, branch: string): string | null {
@@ -859,26 +1016,34 @@ export async function deleteLocalBranch(branch: string, cwd: string = process.cw
     throw new ConflictError(`This page is running from ${branch}. Switch to another branch, then delete it from there.`);
   }
   const worktree = worktreeOf(await git(paths.root, ["worktree", "list", "--porcelain"]), branch);
-  if (worktree && (await git(worktree, ["status", "--porcelain"])) !== "") {
+  if (worktree && (await git(worktree, ["status", "--porcelain", "--untracked-files=normal"])) !== "") {
     throw new ConflictError(`${branch} has changes that aren't committed, in ${worktree}. Commit or discard them, then delete it.`);
   }
 
-  const pid = (await readState(paths.commonDir)).branches[branch]?.pid;
-  if (pid !== undefined) {
-    try {
-      stopProcess(pid);
-      // Give the server a moment to stop writing into the folder that is about to go.
-      await new Promise((done) => setTimeout(done, 700));
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
-    }
+  const rec = (await readState(paths.commonDir)).branches[branch];
+  if (rec) {
+    const found = await stopServer(rec);
+    if (found === "unknown") throw notConfirmed(branch, rec);
+    // Give the server a moment to stop writing into the folder that is about to go.
+    if (found === "ours") await new Promise((done) => setTimeout(done, 700));
   }
-  if (worktree) await git(paths.root, ["worktree", "remove", worktree]);
-  const tip = await git(paths.root, ["rev-parse", `refs/heads/${branch}`]);
-  await git(paths.root, ["update-ref", `refs/switchboard/deleted/${branch.replace(/^lab\//, "")}`, tip]);
+  // git refuses a working copy with new files in it, but only when it isn't set to hide them.
+  if (worktree) await git(paths.root, ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", worktree]);
+  await keepDeleted(paths.root, branch.replace(/^lab\//, ""), await git(paths.root, ["rev-parse", `refs/heads/${branch}`]));
   await git(paths.root, ["branch", "-D", branch]);
 
-  const state = await readState(paths.commonDir);
-  delete state.branches[branch];
-  await writeState(paths.commonDir, state);
+  await changeState(paths.commonDir, (state) => {
+    delete state.branches[branch];
+  });
+}
+
+/**
+ * Points refs/switchboard/deleted/<name> at a deleted branch's last commit. An earlier branch of the same name that is
+ * kept there moves to <name>-<its short commit> first, so its commits stay reachable too.
+ */
+async function keepDeleted(root: string, name: string, tip: string): Promise<void> {
+  const ref = `refs/switchboard/deleted/${name}`;
+  const kept = await git(root, ["for-each-ref", "--format=%(objectname)", ref]);
+  if (kept && kept !== tip) await keepDeleted(root, `${name}-${await git(root, ["rev-parse", "--short", kept])}`, kept);
+  await git(root, ["update-ref", ref, tip]);
 }

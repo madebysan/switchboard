@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -123,5 +123,108 @@ test("a nested prototype opts in to file copying and uses the repository's actua
     await assert.rejects(readFile(state), { code: "ENOENT" });
   } finally {
     await rm(base, { recursive: true, force: true });
+  }
+});
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** A prototype with one commit and its switchboard.json, and a way to run the command in it. */
+async function prototype(config: object = {}): Promise<{ dir: string; git: (...args: string[]) => string; run: (...args: string[]) => string }> {
+  const dir = await mkdtemp(join(tmpdir(), "sb-cli-"));
+  const git = (...args: string[]) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+  git("init", "-q", "-b", "main");
+  await writeFile(join(dir, ".gitignore"), ".lanes/\n");
+  await writeFile(join(dir, "switchboard.json"), JSON.stringify({ main: "http://localhost:47601", dev: "node -v {port}", install: "", copy: [], port: 47600, ...config }));
+  git("add", "-A");
+  git("commit", "-q", "-m", "init");
+  const run = (...args: string[]) => {
+    const result = spawnSync(process.execPath, [join(root, "bin/switchboard.mjs"), ...args], { cwd: dir, encoding: "utf8", timeout: 20_000 });
+    return result.stdout + result.stderr;
+  };
+  return { dir, git, run };
+}
+
+test("the command never signals a program that has taken over a saved process id", async () => {
+  // The port is one the helper refuses, so a start that gets as far as running it ends at once.
+  const { dir, git, run } = await prototype({ port: 70_000 });
+  const others = [1, 2].map(() => spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", detached: true }));
+  try {
+    const [a, b] = others.map((c) => c.pid ?? 0);
+    assert.ok(a && b);
+    const helper = join(dir, ".git", "switchboard-helper.json");
+    // What an older version left behind before a restart, and what this one leaves.
+    for (const started of [() => ({}), (pid: number) => ({ pidStarted: `${pid} Thu Jan  1 00:00:00 1970` })]) {
+      await writeFile(helper, JSON.stringify({ pid: a, port: 47602, ...started(a) }));
+      await writeFile(join(dir, ".git", "switchboard-local.json"), JSON.stringify({ branches: { "lab/x": { url: "http://localhost:47603", deploy: "ready", pid: b, worktree: join(dir, ".lanes", "x"), log: "/l", ...started(b) } } }));
+      assert.doesNotMatch(run("start"), /already running/);
+      await writeFile(helper, JSON.stringify({ pid: a, port: 47602, ...started(a) }));
+      assert.match(run("stop"), /Nothing was running/);
+      await assert.rejects(readFile(helper), { code: "ENOENT" });
+      assert.deepEqual([isAlive(a), isAlive(b)], [true, true]);
+    }
+    assert.equal(git("status", "--porcelain"), "");
+  } finally {
+    for (const child of others) child.kill();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("clean leaves a working copy with new files alone even when git is set to hide them", async () => {
+  const { dir, git, run } = await prototype();
+  try {
+    git("config", "status.showUntrackedFiles", "no");
+    git("worktree", "add", "-q", "-b", "lab/drafts", join(dir, ".lanes", "drafts"));
+    git("worktree", "add", "-q", "-b", "lab/empty", join(dir, ".lanes", "empty"));
+    await writeFile(join(dir, ".lanes", "drafts", "draft.txt"), "not committed");
+    const said = run("clean", "--yes");
+    assert.match(said, /drafts: left alone/);
+    assert.match(said, /Removed empty/);
+    assert.equal(await readFile(join(dir, ".lanes", "drafts", "draft.txt"), "utf8"), "not committed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stop ends the running helper and the branch servers it started", async () => {
+  const { dir, run } = await prototype({ port: 47610, main: "http://localhost:47611", dev: ["node", "-e", "require('node:http').createServer((q, s) => s.end('ok')).listen({port})"] });
+  const started = spawn(process.execPath, [join(root, "bin/switchboard.mjs"), "start"], { cwd: dir, stdio: "ignore" });
+  const ended = new Promise((done) => started.once("exit", done));
+  let pid = 0;
+  try {
+    const api = "http://localhost:47610/api/branches";
+    const until = async <T,>(look: () => Promise<T | false>): Promise<T> => {
+      for (let i = 0; i < 100; i++) {
+        const found = await look().catch(() => false as const);
+        if (found) return found;
+        await new Promise((done) => setTimeout(done, 100));
+      }
+      throw new Error("it never happened");
+    };
+    await until(async () => (await fetch(api)).ok);
+    const made = await fetch(`${api}/create`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "one" }) });
+    assert.equal(made.status, 200, await made.clone().text());
+    pid = await until(async () => {
+      const state = JSON.parse(await readFile(join(dir, ".git", "switchboard-local.json"), "utf8"));
+      const rec = state.branches["lab/one"];
+      return rec.deploy === "ready" && (rec.pid as number);
+    });
+    assert.match(run("start"), /already running/);
+    assert.match(run("doctor"), /lab\/one has a server running/);
+    const said = run("stop");
+    assert.match(said, /Stopped Switchboard/);
+    assert.match(said, /Stopped the server of lab\/one/);
+    await ended;
+    await until(async () => !isAlive(pid));
+  } finally {
+    started.kill();
+    if (pid && isAlive(pid)) process.kill(pid);
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
