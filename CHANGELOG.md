@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Stopping and deleting only end a process Switchboard can recognise by its id and start time. After a restart or a crash, a program that was given an old id is left alone. A server started by an earlier version has to be ended by hand once.
+- Branches started close together no longer get the same port, a branch whose old port was taken starts on another one, and starting a branch twice at once starts one server.
+- A branch whose start was interrupted reads as not started and can be started again.
+- A branch opened after `switchboard clean` gets its packages installed again.
+- Deleting or cleaning refuses a working copy with new files even when git is set to hide untracked files. Deleting a second branch of the same name keeps the first one's commits reachable.
+- Copied briefs quote reviewers' words and keep every field on one line, so a comment can't pass for part of the brief.
+- Deployed panels read the branch list from storage once per refresh instead of twice.
 - Both generated bundles include the full licence texts for the code they ship.
 - The mock panel selects its sample main branch even on a feature branch or outside a Git checkout.
 - The launcher explains which Node versions can load TypeScript before starting Switchboard.

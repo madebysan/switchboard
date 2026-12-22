@@ -2,7 +2,7 @@
 // A selector alone breaks as soon as the markup shifts, so each anchor also keeps a description of the selected element.
 // When the selector no longer points at the same thing, the description helps find it again. When
 // nothing matches, the comment falls back to where the click was on the page and reads as "detached".
-import { descriptiveText, type CommentAnchor } from "../contract.ts";
+import { descriptiveText, singleLine, type CommentAnchor } from "../contract.ts";
 
 const PRIVATE_TEXT = "[data-switchboard-private],input,textarea,select,script,style,[contenteditable],[hidden],[aria-hidden=true]";
 /** Ids a UI library makes up per render. They change on every load, so a selector built on one never matches again. */
@@ -10,7 +10,8 @@ const GENERATED_ID = /^(radix-|headlessui-|react-aria|mui-|base-ui|floating-ui|_
 const DIALOG_ROLES = ["dialog", "alertdialog"];
 
 // Cut first, then trim again: a cut that lands just after a space must not leave it, or the same text read twice differs.
-const trim = (text: string, limit = 160): string => text.replace(/\s+/g, " ").trim().slice(0, limit).trimEnd();
+// Control characters become spaces, as they do in a stored comment, so the two still compare equal.
+const trim = (text: string, limit = 160): string => singleLine(text).replace(/\s+/g, " ").trim().slice(0, limit).trimEnd();
 
 /** The text a person sees in an element, without what they typed into fields. */
 export function textFor(element: Element): string {

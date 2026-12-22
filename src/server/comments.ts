@@ -5,7 +5,7 @@ import { changeText, withFileLock } from "./storage.ts";
 import type { Storage } from "./storage.ts";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { COMMENT_AUTHOR_MAX, COMMENT_BODY_MAX, descriptiveText, shareableView } from "../contract.ts";
+import { COMMENT_AUTHOR_MAX, COMMENT_BODY_MAX, descriptiveText, plainLines, shareableView, singleLine } from "../contract.ts";
 import type { CommentAction, CommentAnchor, CommentOpenerStep, CommentThread } from "../contract.ts";
 import { ValidationError } from "./store.ts";
 
@@ -113,14 +113,14 @@ export function storedComments(storage: Storage): CommentsStore {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-function text(v: unknown, what: string, max: number): string {
-  if (typeof v !== "string" || v.trim() === "") throw new ValidationError(`${what} can't be empty.`);
-  const t = v.trim();
+function text(v: unknown, what: string, max: number, clean = singleLine): string {
+  const t = typeof v === "string" ? clean(v).trim() : "";
+  if (t === "") throw new ValidationError(`${what} can't be empty.`);
   if (t.length > max) throw new ValidationError(`${what} is too long (${max} characters at most).`);
   return t;
 }
 
-const optional = (v: unknown, max: number): string | undefined => (typeof v === "string" && v ? v.slice(0, max) : undefined);
+const optional = (v: unknown, max: number): string | undefined => (typeof v === "string" && v ? singleLine(v).slice(0, max) : undefined);
 
 function num(v: unknown, what: string): number {
   if (typeof v !== "number" || !Number.isFinite(v)) throw new ValidationError(`The comment's position is missing "${what}".`);
@@ -134,8 +134,8 @@ function parseAnchor(v: unknown): CommentAnchor {
   }
   const clamp = (n: number): number => Math.max(0, Math.min(1, n));
   const anchor: CommentAnchor = {
-    selector: v.selector,
-    text: typeof v.text === "string" ? descriptiveText(v.text).slice(0, 160) : "",
+    selector: singleLine(v.selector),
+    text: typeof v.text === "string" ? descriptiveText(singleLine(v.text)).slice(0, 160) : "",
     x: clamp(num(v.x, "x")),
     y: clamp(num(v.y, "y")),
     pageX: num(v.pageX, "pageX"),
@@ -157,7 +157,7 @@ function parseOpener(v: unknown): CommentOpenerStep[] | undefined {
   const steps: CommentOpenerStep[] = [];
   for (const raw of v.slice(0, 6)) {
     if (!isRecord(raw) || typeof raw.selector !== "string" || raw.selector.length > 2000) continue;
-    const step: CommentOpenerStep = { selector: raw.selector, text: typeof raw.text === "string" ? descriptiveText(raw.text).slice(0, 160) : "" };
+    const step: CommentOpenerStep = { selector: singleLine(raw.selector), text: typeof raw.text === "string" ? descriptiveText(singleLine(raw.text)).slice(0, 160) : "" };
     const opens = optional(raw.opens, 120);
     if (opens !== undefined) step.opens = descriptiveText(opens);
     if (raw.kind === "dialog" || raw.kind === "expand") step.kind = raw.kind;
@@ -186,11 +186,11 @@ export function parseCommentAction(body: unknown): CommentAction {
         view: typeof body.view === "string" ? shareableView(body.view) : "",
         anchor: parseAnchor(body.anchor),
         author: text(body.author, "Your name", COMMENT_AUTHOR_MAX),
-        body: text(body.body, "The comment", COMMENT_BODY_MAX),
+        body: text(body.body, "The comment", COMMENT_BODY_MAX, plainLines),
       };
     }
     case "reply":
-      return { type: "reply", id: id(), author: text(body.author, "Your name", COMMENT_AUTHOR_MAX), body: text(body.body, "The reply", COMMENT_BODY_MAX) };
+      return { type: "reply", id: id(), author: text(body.author, "Your name", COMMENT_AUTHOR_MAX), body: text(body.body, "The reply", COMMENT_BODY_MAX, plainLines) };
     case "resolve":
       if (typeof body.resolved !== "boolean") throw new ValidationError("\"resolved\" must be true or false.");
       return { type: "resolve", id: id(), resolved: body.resolved };

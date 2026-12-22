@@ -14,6 +14,8 @@ import { createConnection } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { checkServer, processStarted, stopProcess } from "../src/server/processes.ts";
+import type { ProcessCheck, RecordedProcess } from "../src/server/processes.ts";
 
 const here = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -125,27 +127,19 @@ async function answers(port: number): Promise<boolean> {
   return false;
 }
 
-/** Stops a server and whatever it started: it runs as the head of its own group (see stopProcess in local.ts). */
-const end = (pid: number): void => {
+/** The helper `start` left running, from its state file. */
+interface HelperState extends RecordedProcess {
+  port?: number;
+}
+function helperState(file: string): HelperState {
   try {
-    process.kill(process.platform === "win32" ? pid : -pid, "SIGTERM");
+    return (JSON.parse(readFileSync(file, "utf8")) ?? {}) as HelperState;
   } catch {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      // Already gone.
-    }
+    // No file, or one that can't be read: nothing is known to run.
+    return {};
   }
-};
-
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
+}
+const checkHelper = (helper: HelperState) => checkServer(helper, helper.port ?? null);
 
 /** What `init` proposes, from what is in the folder. */
 function detect(): Config {
@@ -200,26 +194,26 @@ Check these settings. Private files stay here unless you list them in "copy". Th
   4. In another terminal:  switchboard start`);
 }
 
-function start(): void {
+/** Said for a process an earlier version started: `switchboard stop` leaves it running too. */
+const unconfirmed = (pid: number | undefined, name: string): string =>
+  `Process ${pid} may be ${name}, but Switchboard can't confirm it. If it is, end it yourself and try again.`;
+
+async function start(): Promise<void> {
   const config = readConfig();
   if (!config) stop(`No ${CONFIG} here. Run \`switchboard init\` first.`);
   const common = commonDir();
   if (!common) stop(`${dir} isn't a git repository.`);
   const stateFile = path.join(common, HELPER_STATE);
-  if (existsSync(stateFile)) {
-    try {
-      const running = JSON.parse(readFileSync(stateFile, "utf8")) as { pid?: number };
-      if (typeof running.pid === "number" && alive(running.pid)) stop(`Switchboard is already running for this prototype (process ${running.pid}). Stop it with \`switchboard stop\`.`);
-    } catch {
-      // A leftover file that can't be read: it is replaced below.
-    }
-  }
+  const running = helperState(stateFile);
+  // A leftover file, from a restart of this computer say, is replaced below.
+  const found = await checkHelper(running);
+  if (found === "unknown") stop(unconfirmed(running.pid, "Switchboard"));
+  if (found === "ours") stop(`Switchboard is already running for this prototype (process ${running.pid}). Stop it with \`switchboard stop\`.`);
   const args = [path.join(here, "scripts", "helper.mts"), dir, "--main", config.main, "--serve", config.dev, "--port", String(config.port)];
   if (config.install) args.push("--install", config.install);
   if (config.passEnv?.length) args.push("--pass-env", config.passEnv.join(","));
   if (config.copy.length) args.push("--copy", config.copy.join(","));
   const child = spawn(process.execPath, args, { stdio: "inherit" });
-  if (child.pid !== undefined) writeFileSync(stateFile, JSON.stringify({ pid: child.pid, port: config.port }));
   const forget = (): void => {
     try {
       rmSync(stateFile, { force: true });
@@ -232,11 +226,20 @@ function start(): void {
     forget();
     process.exit(code ?? 0);
   });
+  if (child.pid === undefined) return;
+  const pidStarted = (await processStarted(child.pid)) ?? undefined;
+  writeFileSync(stateFile, JSON.stringify({ pid: child.pid, pidStarted, port: config.port }));
 }
 
-interface LocalState {
-  branches?: Record<string, { pid?: number; worktree?: string }>;
+interface LocalBranch extends RecordedProcess {
+  worktree?: string;
+  url?: string | null;
 }
+interface LocalState {
+  branches?: Record<string, LocalBranch>;
+}
+const checkBranch = (b: LocalBranch) => checkServer(b, (b.url && URL.canParse(b.url) && Number(new URL(b.url).port)) || null);
+
 function localState(common: string): LocalState {
   try {
     return JSON.parse(readFileSync(path.join(common, "switchboard-local.json"), "utf8")) as LocalState;
@@ -245,45 +248,45 @@ function localState(common: string): LocalState {
   }
 }
 
-function stopAll(): void {
+async function stopAll(): Promise<void> {
   const common = commonDir();
   if (!common) stop(`${dir} isn't a git repository.`);
-  let stopped = 0;
-  const stateFile = path.join(common, HELPER_STATE);
-  if (existsSync(stateFile)) {
-    try {
-      const running = JSON.parse(readFileSync(stateFile, "utf8")) as { pid?: number };
-      if (typeof running.pid === "number" && alive(running.pid)) {
-        process.kill(running.pid, "SIGTERM");
-        ok("Stopped Switchboard");
-        stopped++;
-      }
-    } catch {
-      // Unreadable: nothing to stop from it.
+  let found = 0;
+  const end = async (what: string, name: string, server: RecordedProcess, check: Promise<ProcessCheck>, signal: (pid: number) => void): Promise<ProcessCheck> => {
+    const state = await check;
+    if (state === "gone" || server.pid === undefined) return "gone";
+    found++;
+    if (state === "unknown") {
+      note(`Left process ${server.pid} running: it may be ${name}, but Switchboard can't confirm it. If it is, end it yourself.`);
+      return state;
     }
-    rmSync(stateFile, { force: true });
-  }
+    try {
+      signal(server.pid);
+      ok(what);
+    } catch (e) {
+      bad(`Couldn't stop ${name}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return state;
+  };
+  const stateFile = path.join(common, HELPER_STATE);
+  const helper = helperState(stateFile);
+  // Only the helper itself: it is not the head of a group.
+  const state = await end("Stopped Switchboard", "Switchboard", helper, checkHelper(helper), (pid) => process.kill(pid, "SIGTERM"));
+  // Kept while it may still be running, so the next `start` knows.
+  if (state !== "unknown") rmSync(stateFile, { force: true });
   for (const [name, b] of Object.entries(localState(common).branches ?? {})) {
-    if (typeof b.pid !== "number" || !alive(b.pid)) continue;
-    end(b.pid);
-    ok(`Stopped the server of ${name}`);
-    stopped++;
+    await end(`Stopped the server of ${name}`, `the server of ${name}`, b, checkBranch(b), stopProcess);
   }
-  if (stopped === 0) note("Nothing was running");
+  if (found === 0) note("Nothing was running");
 }
 
-function clean(): void {
+async function clean(): Promise<void> {
   const common = commonDir();
   if (!common) stop(`${dir} isn't a git repository.`);
-  const helper = path.join(common, HELPER_STATE);
-  if (existsSync(helper)) {
-    try {
-      const running = JSON.parse(readFileSync(helper, "utf8")) as { pid?: number };
-      if (typeof running.pid === "number" && alive(running.pid)) stop("Switchboard is running for this prototype. Run `switchboard stop` first.");
-    } catch {
-      // Unreadable: treated as not running.
-    }
-  }
+  const helper = helperState(path.join(common, HELPER_STATE));
+  const helperFound = await checkHelper(helper);
+  if (helperFound === "unknown") stop(unconfirmed(helper.pid, "Switchboard"));
+  if (helperFound === "ours") stop("Switchboard is running for this prototype. Run `switchboard stop` first.");
   const lanes = path.join(dir, ".lanes");
   const copies = existsSync(lanes) ? readdirSync(lanes, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name) : [];
   if (copies.length === 0) return note("No branch working copies to remove");
@@ -295,14 +298,20 @@ function clean(): void {
   }
   for (const name of copies) {
     const target = path.join(lanes, name);
-    const servers = Object.values(localState(common).branches ?? {});
-    const busy = servers.find((b) => b.worktree === target && typeof b.pid === "number" && alive(b.pid));
-    if (busy) {
+    const servers = Object.values(localState(common).branches ?? {}).filter((b) => b.worktree === target);
+    const states = await Promise.all(servers.map(checkBranch));
+    const unknown = servers[states.indexOf("unknown")];
+    if (unknown) {
+      bad(`${name}: left alone. ${unconfirmed(unknown.pid, "its server")}`);
+      continue;
+    }
+    if (states.includes("ours")) {
       bad(`${name}: its server is still running. Run \`switchboard stop\` first.`);
       continue;
     }
-    // Plain `git worktree remove` refuses a copy with uncommitted changes, which is what we want.
-    if (git(["worktree", "remove", target]) === null) bad(`${name}: left alone (it has changes that aren't committed, or git doesn't know it as a working copy)`);
+    // Plain `git worktree remove` refuses a copy with uncommitted changes, which is what we want. Git must not be set to
+    // hide new files, or it doesn't see those.
+    if (git(["-c", "status.showUntrackedFiles=normal", "worktree", "remove", target]) === null) bad(`${name}: left alone (it has changes that aren't committed, or git doesn't know it as a working copy)`);
     else ok(`Removed ${name}`);
   }
 }
@@ -359,7 +368,7 @@ async function doctor(): Promise<void> {
   else note(`Couldn't find the page's <head> to check for the script tag. It should contain:\n    ${tag(config.port)}`);
 
   for (const [name, b] of Object.entries(localState(common).branches ?? {})) {
-    if (typeof b.pid === "number" && alive(b.pid)) ok(`${name} has a server running`);
+    if ((await checkBranch(b)) !== "gone") ok(`${name} has a server running`);
   }
   finish(problems);
 }
@@ -374,13 +383,13 @@ switch (command) {
     init();
     break;
   case "start":
-    start();
+    await start();
     break;
   case "stop":
-    stopAll();
+    await stopAll();
     break;
   case "clean":
-    clean();
+    await clean();
     break;
   case "doctor":
     await doctor();
